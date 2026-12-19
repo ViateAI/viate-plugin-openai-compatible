@@ -1,5 +1,8 @@
 import {
+  INBOUND_HEADER_ALLOWLIST,
+  OUTBOUND_HEADER_ALLOWLIST,
   modelList,
+  pickAllowedHeaders,
   toModelList,
   type CredentialsWrite,
   type HttpExchange,
@@ -11,15 +14,31 @@ import {
   type ViatePlugin,
 } from "@viateai/sdk";
 
-const INBOUND_HEADERS: Record<string, true> = {
-  "anthropic-beta": true,
-  "anthropic-version": true,
-  "openai-beta": true,
-};
-const OUTBOUND_HEADERS: Record<string, true> = {
-  "content-type": true,
-  "cache-control": true,
-};
+const EXTRA_INBOUND_HEADERS = [
+  "session-id",
+  "session_id",
+  "x-session-id",
+  "x-session-affinity",
+  "conversation_id",
+  "conversation-id",
+  "thread-id",
+  "x-client-request-id",
+  "originator",
+  "version",
+  "user-agent",
+  "x-codex-turn-state",
+  "x-codex-turn-metadata",
+  "x-codex-window-id",
+  "x-openai-internal-codex-responses-lite",
+] as const;
+
+const EXTRA_OUTBOUND_HEADERS = [
+  "retry-after",
+  "x-codex-turn-state",
+] as const;
+
+const INBOUND_HEADERS = [...new Set([...INBOUND_HEADER_ALLOWLIST, ...EXTRA_INBOUND_HEADERS])];
+const OUTBOUND_HEADERS = [...new Set([...OUTBOUND_HEADER_ALLOWLIST, ...EXTRA_OUTBOUND_HEADERS])];
 const DEFAULT_ACCEPT = "application/json, text/event-stream";
 const SPEECH_ACCEPT = "audio/*, application/octet-stream, application/json";
 
@@ -303,7 +322,7 @@ async function jsonRequest(
 ): Promise<HttpExchange> {
   const credentials = readCredentials(connection.credentials);
   const headers: Record<string, string> = {
-    ...pickHeaders(request.headers, INBOUND_HEADERS),
+    ...pickAllowedHeaders(request.headers, effectiveAllowlist(request.headers, INBOUND_HEADERS)),
     accept,
   };
   if (method === "POST") {
@@ -332,7 +351,7 @@ async function jsonRequest(
 
   return {
     status: upstream.status,
-    headers: pickHeaders(upstream.headers, OUTBOUND_HEADERS),
+    headers: pickAllowedHeaders(upstream.headers, effectiveAllowlist(upstream.headers, OUTBOUND_HEADERS)),
     body: upstream.body,
   };
 }
@@ -353,16 +372,29 @@ function providerUrl(baseUrl: string, path: string): string {
   return `${trimmed}/v1/${path}`;
 }
 
-function pickHeaders(
-  headers: Headers | Record<string, string>,
-  allowed: Record<string, true>,
-): Record<string, string> {
-  const picked: Record<string, string> = {};
-  const entries = headers instanceof Headers ? headers.entries() : Object.entries(headers);
-  for (const [name, value] of entries) {
-    if (allowed[name.toLowerCase()] && value) picked[name.toLowerCase()] = value;
+function effectiveAllowlist(
+  headers: Headers | Record<string, string | string[] | undefined>,
+  allowlist: readonly string[],
+): string[] {
+  const blocked = new Set<string>();
+  const values: string[] =
+    typeof Headers !== "undefined" && headers instanceof Headers
+      ? [headers.get("connection") ?? ""]
+      : Object.entries(headers).flatMap(([name, value]) => {
+          if (name.toLowerCase() !== "connection" || !value) {
+            return [];
+          }
+          return Array.isArray(value) ? value : [value];
+        });
+  for (const raw of values) {
+    for (const part of raw.split(",")) {
+      const token = part.trim().toLowerCase();
+      if (token) {
+        blocked.add(token);
+      }
+    }
   }
-  return picked;
+  return blocked.size === 0 ? [...allowlist] : allowlist.filter((name) => !blocked.has(name.toLowerCase()));
 }
 
 function isAbortError(error: unknown): boolean {

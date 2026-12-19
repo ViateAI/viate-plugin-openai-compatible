@@ -345,6 +345,134 @@ describe("openai-compatible plugin", () => {
       await server.close();
     }
   });
+
+  it("relays session, client identity, and Codex sticky headers on responses and chatCompletions while blocking private headers", async () => {
+    const seen: Array<{ url: string; headers: Record<string, string | string[] | undefined> }> = [];
+    const server = await listen(async (req, res) => {
+      seen.push({ url: req.url ?? "", headers: req.headers });
+      await readBody(req);
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        "retry-after": "5",
+        "x-codex-turn-state": "upstream-turn-state",
+        "x-private": "upstream-leak",
+        "set-cookie": "sid=leak",
+      });
+      res.end(JSON.stringify({ id: "ok" }));
+    });
+    try {
+      const inbound = {
+        "anthropic-beta": "tools-2024",
+        "anthropic-version": "2023-06-01",
+        "openai-beta": "assistants=v2",
+        "session-id": "sess-1",
+        session_id: "sess-1-legacy",
+        "x-session-id": "sess-1-x",
+        "x-session-affinity": "affinity-1",
+        conversation_id: "conv-1",
+        "conversation-id": "conv-1-hyphen",
+        "thread-id": "thread-1",
+        "x-client-request-id": "req-1",
+        originator: "codex_exec",
+        version: "0.171.0",
+        "user-agent": "codex_exec/0.171.0",
+        "x-codex-turn-state": "client-turn-state",
+        "x-codex-turn-metadata": "{\"turn\":1}",
+        "x-codex-window-id": "thread-1:0",
+        "x-openai-internal-codex-responses-lite": "true",
+        authorization: "Bearer client-secret",
+        cookie: "viate_admin=secret",
+        "x-private": "client-leak",
+      };
+
+      const expected = {
+        "anthropic-beta": "tools-2024",
+        "anthropic-version": "2023-06-01",
+        "openai-beta": "assistants=v2",
+        "session-id": "sess-1",
+        session_id: "sess-1-legacy",
+        "x-session-id": "sess-1-x",
+        "x-session-affinity": "affinity-1",
+        conversation_id: "conv-1",
+        "conversation-id": "conv-1-hyphen",
+        "thread-id": "thread-1",
+        "x-client-request-id": "req-1",
+        originator: "codex_exec",
+        version: "0.171.0",
+        "user-agent": "codex_exec/0.171.0",
+        "x-codex-turn-state": "client-turn-state",
+        "x-codex-turn-metadata": "{\"turn\":1}",
+        "x-codex-window-id": "thread-1:0",
+        "x-openai-internal-codex-responses-lite": "true",
+      };
+
+      for (const [fn, path] of [
+        [responses, "/v1/responses"],
+        [chatCompletions, "/v1/chat/completions"],
+      ] as const) {
+        const result = await fn(
+          { body: { model: "demo", input: "hello", messages: [] }, headers: inbound },
+          connection(server.url, "upstream-key"),
+        );
+        assert.equal(result.status, 200);
+        await readStream(result.body);
+        assert.equal(result.headers["content-type"], "application/json");
+        assert.equal(result.headers["cache-control"], "no-store");
+        assert.equal(result.headers["retry-after"], "5");
+        assert.equal(result.headers["x-codex-turn-state"], "upstream-turn-state");
+        assert.equal(result.headers["x-private"], undefined);
+        assert.equal(result.headers["set-cookie"], undefined);
+
+        const request = seen.at(-1);
+        assert.equal(request?.url, path);
+        assert.equal(request?.headers.authorization, "Bearer upstream-key");
+        assert.equal(request?.headers.cookie, undefined);
+        assert.equal(request?.headers["x-private"], undefined);
+        for (const [name, value] of Object.entries(expected)) {
+          assert.equal(request?.headers[name], value, `expected ${name} to pass through on ${path}`);
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("drops Connection-nominated hop-by-hop headers in both directions while keeping unnominated headers", async () => {
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    const server = await listen(async (req, res) => {
+      seenHeaders = req.headers;
+      await readBody(req);
+      res.writeHead(200, {
+        connection: "close, X-Codex-Turn-State",
+        "content-type": "application/json",
+        "retry-after": "6",
+        "x-codex-turn-state": "drop-upstream-state",
+      });
+      res.end(JSON.stringify({ id: "ok" }));
+    });
+    try {
+      const result = await responses(
+        {
+          body: { model: "demo", input: "hello" },
+          headers: {
+            Connection: "close, Session-Id",
+            "session-id": "fixture-local",
+            "thread-id": "keep-thread",
+          },
+        },
+        connection(server.url, "upstream-key"),
+      );
+      assert.equal(result.status, 200);
+      await readStream(result.body);
+      assert.equal(seenHeaders["session-id"], undefined);
+      assert.equal(seenHeaders["thread-id"], "keep-thread");
+      assert.equal(result.headers["x-codex-turn-state"], undefined);
+      assert.equal(result.headers["retry-after"], "6");
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 function connection(baseUrl: string, apiKey?: string): ProviderConnection {
