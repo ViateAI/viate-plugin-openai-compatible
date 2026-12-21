@@ -46,6 +46,7 @@ const PROVIDER_ID = "openai-compatible";
 const UPSTREAM_PROVIDER_SETTING_KEY = "upstreamProvider";
 const CONTROL_CHAR_RE = /[\r\n\t\v\f\u0000-\u001f\u007f]/;
 const MAX_UPSTREAM_LENGTH = 120;
+const PRINTABLE_ASCII_RE = /^[\x20-\x7E]+$/;
 
 export type OpenAiCompatibleCredentials = {
   baseUrl: string;
@@ -321,10 +322,14 @@ async function jsonRequest(
   accept: string = DEFAULT_ACCEPT,
 ): Promise<HttpExchange> {
   const credentials = readCredentials(connection.credentials);
+  const allowedInbound = effectiveAllowlist(request.headers, INBOUND_HEADERS);
   const headers: Record<string, string> = {
-    ...pickAllowedHeaders(request.headers, effectiveAllowlist(request.headers, INBOUND_HEADERS)),
+    ...pickAllowedHeaders(request.headers, allowedInbound),
     accept,
   };
+  if (path === "responses" && allowedInbound.includes("session-id")) {
+    applyFallbackSessionIdHeader(headers, "body" in request ? request.body : undefined);
+  }
   if (method === "POST") {
     headers["content-type"] = "application/json";
   }
@@ -395,6 +400,33 @@ function effectiveAllowlist(
     }
   }
   return blocked.size === 0 ? [...allowlist] : allowlist.filter((name) => !blocked.has(name.toLowerCase()));
+}
+
+function applyFallbackSessionIdHeader(headers: Record<string, string>, body: unknown): void {
+  if (headers["session-id"]?.trim()) {
+    return;
+  }
+  const bodyCacheKey =
+    body !== null && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>).prompt_cache_key
+      : undefined;
+  const fallback =
+    validSessionHeaderValue(headers["x-session-id"]) ??
+    validSessionHeaderValue(headers.session_id) ??
+    validSessionHeaderValue(bodyCacheKey);
+  if (fallback) {
+    headers["session-id"] = fallback;
+  } else {
+    delete headers["session-id"];
+  }
+}
+
+function validSessionHeaderValue(value: unknown): string | undefined {
+  if (typeof value !== "string" || !PRINTABLE_ASCII_RE.test(value)) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 function isAbortError(error: unknown): boolean {
