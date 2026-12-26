@@ -1,4 +1,5 @@
 import {
+  modelList,
   toModelList,
   type CredentialsWrite,
   type HttpExchange,
@@ -105,6 +106,14 @@ export async function listModels(
   connection: ProviderConnection,
 ): Promise<ModelList> {
   const exchange = await jsonRequest("GET", "models", request, connection);
+  if (exchange.status === 404 || exchange.status === 405) {
+    await exchange.body?.cancel().catch(() => {});
+    const fallback = await fetchTeiInfoModels(request, connection);
+    if (fallback) {
+      return fallback;
+    }
+    throw Object.assign(new Error(`upstream models request failed (${exchange.status})`), { statusCode: 502 });
+  }
   if (exchange.status >= 400) {
     throw Object.assign(new Error(`upstream models request failed (${exchange.status})`), { statusCode: 502 });
   }
@@ -113,6 +122,76 @@ export async function listModels(
   }
   const payload = JSON.parse(await new Response(exchange.body).text()) as unknown;
   return toModelList(payload);
+}
+
+async function fetchTeiInfoModels(
+  request: JsonGetRequest,
+  connection: ProviderConnection,
+): Promise<ModelList | null> {
+  const credentials = readCredentials(connection.credentials);
+  const headers: Record<string, string> = {
+    accept: "application/json",
+  };
+  if (credentials.apiKey) {
+    headers.authorization = `Bearer ${credentials.apiKey}`;
+  }
+  let upstream: Response;
+  try {
+    upstream = await fetch(teiInfoUrl(credentials.baseUrl), {
+      method: "GET",
+      headers,
+      signal: request.signal,
+    });
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
+    return null;
+  }
+  if (upstream.status !== 200) {
+    await upstream.body?.cancel().catch(() => {});
+    return null;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(await upstream.text()) as unknown;
+  } catch {
+    return null;
+  }
+  return parseTeiInfoModels(payload);
+}
+
+function parseTeiInfoModels(payload: unknown): ModelList | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  const servedModelName = typeof record.served_model_name === "string" ? record.served_model_name.trim() : "";
+  const modelId = typeof record.model_id === "string" ? record.model_id.trim() : "";
+  const maxInputLength =
+    typeof record.max_input_length === "number" &&
+    Number.isFinite(record.max_input_length) &&
+    record.max_input_length > 0
+      ? Math.trunc(record.max_input_length)
+      : undefined;
+  const hasModelType = "model_type" in record && record.model_type !== undefined;
+  const isTeiInfo = Boolean(servedModelName) || (Boolean(modelId) && (hasModelType || maxInputLength !== undefined));
+  if (!isTeiInfo) {
+    return null;
+  }
+  const id = servedModelName || modelId;
+  if (!id) {
+    return null;
+  }
+  return modelList([{ id, ...(maxInputLength !== undefined ? { context_length: maxInputLength } : {}) }]);
+}
+
+function teiInfoUrl(baseUrl: string): string {
+  const trimmed = baseUrl
+    .replace(/\/+$/, "")
+    .replace(/\/v1\/models$/, "")
+    .replace(/\/v1$/, "");
+  return `${trimmed}/info`;
 }
 
 async function jsonRequest(

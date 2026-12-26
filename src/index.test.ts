@@ -172,6 +172,115 @@ describe("openai-compatible plugin", () => {
       await server.close();
     }
   });
+
+  it("falls back to TEI /info on 404 or 405 with Bearer auth and prefers served_model_name", async () => {
+    const seen: Array<{ url: string; auth: string | undefined }> = [];
+    const server = await listen((req, res) => {
+      seen.push({ url: req.url ?? "", auth: req.headers.authorization });
+      if (req.url === "/v1/models" || req.url === "/prefix/v1/models") {
+        res.writeHead(seen.length === 1 ? 404 : 405, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      if (req.url === "/info" || req.url === "/prefix/info") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          model_id: "/data/model",
+          served_model_name: "BAAI/bge-small-zh-v1.5",
+          model_type: { embedding: { pooling: "cls" } },
+          max_input_length: 512,
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      const rootModels = await listModels({ headers: {} }, connection(server.url, "embed-key"));
+      assert.deepEqual(rootModels, {
+        object: "list",
+        data: [{ id: "BAAI/bge-small-zh-v1.5", object: "model", context_length: 512 }],
+      });
+      const v1Models = await listModels({ headers: {} }, connection(`${server.url}/v1`, "embed-key"));
+      assert.deepEqual(v1Models, {
+        object: "list",
+        data: [{ id: "BAAI/bge-small-zh-v1.5", object: "model", context_length: 512 }],
+      });
+      const prefixModels = await listModels({ headers: {} }, connection(`${server.url}/prefix/v1`, "embed-key"));
+      assert.deepEqual(prefixModels, {
+        object: "list",
+        data: [{ id: "BAAI/bge-small-zh-v1.5", object: "model", context_length: 512 }],
+      });
+      assert.deepEqual(seen, [
+        { url: "/v1/models", auth: "Bearer embed-key" },
+        { url: "/info", auth: "Bearer embed-key" },
+        { url: "/v1/models", auth: "Bearer embed-key" },
+        { url: "/info", auth: "Bearer embed-key" },
+        { url: "/prefix/v1/models", auth: "Bearer embed-key" },
+        { url: "/prefix/info", auth: "Bearer embed-key" },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("supports TEI /info with model_id + model_type and rejects non-TEI /info payloads", async () => {
+    let mode: "model-id" | "non-tei" = "model-id";
+    const server = await listen((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(404);
+        res.end("missing");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      if (mode === "model-id") {
+        res.end(JSON.stringify({ model_id: "BAAI/bge-m3", model_type: { embedding: {} }, max_input_length: 8192 }));
+      } else {
+        res.end(JSON.stringify({ status: "ok", version: "1.2.3" }));
+      }
+    });
+    try {
+      const models = await listModels({ headers: {} }, connection(server.url));
+      assert.deepEqual(models, {
+        object: "list",
+        data: [{ id: "BAAI/bge-m3", object: "model", context_length: 8192 }],
+      });
+      mode = "non-tei";
+      await assert.rejects(
+        () => listModels({ headers: {} }, connection(server.url)),
+        (error: unknown) =>
+          error instanceof Error &&
+          /upstream models request failed \(404\)/.test(error.message) &&
+          (error as { statusCode?: number }).statusCode === 502,
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("does not fall back to /info on 401 or 500 from /v1/models", async () => {
+    const seen: string[] = [];
+    let status = 401;
+    const server = await listen((req, res) => {
+      seen.push(req.url ?? "");
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "fail" }));
+    });
+    try {
+      await assert.rejects(
+        () => listModels({ headers: {} }, connection(server.url, "bad-key")),
+        /upstream models request failed \(401\)/,
+      );
+      status = 500;
+      await assert.rejects(
+        () => listModels({ headers: {} }, connection(server.url, "bad-key")),
+        /upstream models request failed \(500\)/,
+      );
+      assert.deepEqual(seen, ["/v1/models", "/v1/models"]);
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 function connection(baseUrl: string, apiKey?: string): ProviderConnection {
