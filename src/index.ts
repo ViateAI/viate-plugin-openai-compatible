@@ -22,32 +22,122 @@ const OUTBOUND_HEADERS: Record<string, true> = {
 };
 
 const PROVIDER_ID = "openai-compatible";
+const UPSTREAM_PROVIDER_SETTING_KEY = "upstreamProvider";
+const CONTROL_CHAR_RE = /[\r\n\t\v\f\u0000-\u001f\u007f]/;
+const MAX_UPSTREAM_LENGTH = 120;
 
 export type OpenAiCompatibleCredentials = {
   baseUrl: string;
   apiKey?: string;
 };
 
+export type OpenAiCompatibleUpstreamIdentity = {
+  id: string;
+  label?: string;
+};
+
+export type OpenAiCompatibleResolveUpstreamInput = {
+  connectionId: string;
+  providerId: string;
+  credentials: unknown;
+  settings: Record<string, unknown>;
+};
+
+type OpenAiCompatibleSettingField = {
+  key: string;
+  label: string;
+  description?: string;
+  placeholder?: string;
+  defaultValue: string;
+  kind: "string";
+  maxLength?: number;
+};
+
+type OpenAiCompatibleProviderHandler = Parameters<PluginContext["registerProvider"]>[0] & {
+  connectionSettings?: OpenAiCompatibleSettingField[];
+  resolveUpstream?(input: OpenAiCompatibleResolveUpstreamInput): OpenAiCompatibleUpstreamIdentity | null;
+};
+
 export const plugin: ViatePlugin = {
   id: PROVIDER_ID,
   register(ctx: PluginContext) {
-    ctx.registerProvider({
+    const provider: OpenAiCompatibleProviderHandler = {
       id: PROVIDER_ID,
       credentialsForm: [
         { key: "baseUrl", label: "Base URL", kind: "url", required: true },
         { key: "apiKey", label: "API Key", kind: "secret" },
       ],
+      connectionSettings: [
+        {
+          key: UPSTREAM_PROVIDER_SETTING_KEY,
+          label: "Upstream provider",
+          description:
+            "Optional override for channel grouping. Leave blank to derive from the Base URL host and non-default port. Connections with the same upstream provider share one pool.",
+          placeholder: "Leave blank to use Base URL host",
+          kind: "string",
+          defaultValue: "",
+          maxLength: MAX_UPSTREAM_LENGTH,
+        },
+      ],
       parseCredentials,
       normalizeCredentials,
+      resolveUpstream,
       chatCompletions,
       listModels,
       embeddings,
       responses,
-    });
+    };
+    ctx.registerProvider(provider);
   },
 };
 
 export default plugin;
+
+export function resolveUpstream(
+  input: OpenAiCompatibleResolveUpstreamInput,
+): OpenAiCompatibleUpstreamIdentity | null {
+  const rawOverride =
+    input.settings && typeof input.settings === "object" && !Array.isArray(input.settings)
+      ? (input.settings as Record<string, unknown>)[UPSTREAM_PROVIDER_SETTING_KEY]
+      : undefined;
+  if (typeof rawOverride === "string") {
+    const trimmed = rawOverride.trim();
+    if (trimmed) {
+      if (trimmed.length > MAX_UPSTREAM_LENGTH || CONTROL_CHAR_RE.test(trimmed)) {
+        return null;
+      }
+      return { id: trimmed.toLowerCase(), label: trimmed };
+    }
+  }
+  if (!input.credentials || typeof input.credentials !== "object" || Array.isArray(input.credentials)) {
+    return null;
+  }
+  const rawBaseUrl =
+    "baseUrl" in input.credentials && typeof (input.credentials as { baseUrl?: unknown }).baseUrl === "string"
+      ? (input.credentials as { baseUrl: string }).baseUrl.trim()
+      : "";
+  if (!rawBaseUrl) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(rawBaseUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return null;
+  }
+  const host = url.hostname.replace(/\.$/, "").toLowerCase();
+  if (!host) {
+    return null;
+  }
+  const normalized = url.port ? `${host}:${url.port}` : host;
+  if (normalized.length > 200 || CONTROL_CHAR_RE.test(normalized)) {
+    return null;
+  }
+  return { id: normalized, label: normalized };
+}
 
 export function parseCredentials(text: string): unknown {
   const trimmed = text.trim();

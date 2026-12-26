@@ -18,6 +18,12 @@ Request bodies are forwarded as JSON. Response bodies, including SSE streams, ar
 | `baseUrl` | yes | `http` or `https`. A trailing slash is removed. |
 | `apiKey` | no | Sent as `Authorization: Bearer`. Omit it for a server with no key. |
 
+Optional connection setting:
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `upstreamProvider` | `""` | Optional override for channel grouping. Leave blank to derive from the normalized `baseUrl` host and non-default port (paths, query strings, and credentials are ignored). Connections sharing the same upstream provider share one pool. |
+
 A raw credential string is treated as `baseUrl`. JSON may use those two fields.
 
 Path joining:

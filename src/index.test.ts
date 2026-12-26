@@ -9,6 +9,7 @@ import {
   normalizeCredentials,
   parseCredentials,
   plugin,
+  resolveUpstream,
   responses,
 } from "./index.js";
 
@@ -27,6 +28,69 @@ describe("openai-compatible plugin", () => {
       { key: "apiKey", label: "API Key", kind: "secret" },
     ]);
     assert.equal(typeof handler?.responses, "function");
+    const extended = handler as ProviderHandler & {
+      connectionSettings?: Array<{ key: string; kind: string; defaultValue: string }>;
+      resolveUpstream?: typeof resolveUpstream;
+    };
+    assert.equal(extended.connectionSettings?.[0]?.key, "upstreamProvider");
+    assert.equal(extended.connectionSettings?.[0]?.kind, "string");
+    assert.equal(extended.connectionSettings?.[0]?.defaultValue, "");
+    assert.equal(typeof extended.resolveUpstream, "function");
+  });
+
+  it("resolves upstream identity from normalized Base URL host/port and supports settings override", () => {
+    const resolve = (baseUrl: string | null, settings: Record<string, unknown> = {}) =>
+      resolveUpstream({
+        connectionId: "c1",
+        providerId: "openai-compatible",
+        credentials: baseUrl === null ? null : { baseUrl, apiKey: "secret-should-not-leak" },
+        settings,
+      });
+
+    // Normalized full hostname (keeps subdomains, strips default ports, userinfo, path, query, hash)
+    assert.deepEqual(
+      resolve("https://user:pass@API.DeepSeek.COM:443/v1/chat?foo=bar#frag"),
+      { id: "api.deepseek.com", label: "api.deepseek.com" },
+    );
+    assert.deepEqual(resolve("http://sub.gateway.example.com:80/openai"), {
+      id: "sub.gateway.example.com",
+      label: "sub.gateway.example.com",
+    });
+    // Non-default port preserved and distinct from default port
+    assert.deepEqual(resolve("https://api.deepseek.com:8443/v1"), {
+      id: "api.deepseek.com:8443",
+      label: "api.deepseek.com:8443",
+    });
+    assert.deepEqual(resolve("http://[::1]:11434/v1"), {
+      id: "[::1]:11434",
+      label: "[::1]:11434",
+    });
+    // Trailing DNS dot normalized
+    assert.deepEqual(resolve("https://api.deepseek.com./v1"), {
+      id: "api.deepseek.com",
+      label: "api.deepseek.com",
+    });
+
+    // Manual override splits same-host connections or merges different-host connections
+    assert.deepEqual(resolve("https://gateway.example.com/team-a/v1", { upstreamProvider: "Team-A" }), {
+      id: "team-a",
+      label: "Team-A",
+    });
+    assert.deepEqual(resolve("https://mirror.example.com/v1", { upstreamProvider: "api.deepseek.com" }), {
+      id: "api.deepseek.com",
+      label: "api.deepseek.com",
+    });
+    // Blank/whitespace override restores Base URL derivation
+    assert.deepEqual(resolve("https://api.deepseek.com/v1", { upstreamProvider: "   " }), {
+      id: "api.deepseek.com",
+      label: "api.deepseek.com",
+    });
+
+    // Unresolved / malformed inputs fail closed (null)
+    assert.equal(resolve(null), null);
+    assert.equal(resolve("ftp://api.example.com/v1"), null);
+    assert.equal(resolve("not-a-valid-url"), null);
+    assert.equal(resolve("https://api.example.com/v1", { upstreamProvider: "bad\nline" }), null);
   });
 
   it("parses and normalizes plugin-owned credentials", () => {
