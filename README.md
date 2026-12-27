@@ -7,9 +7,10 @@ The package name stays `openai-compatible` because this is not a chat-completion
 - `POST /v1/chat/completions`
 - `POST /v1/embeddings`
 - `POST /v1/responses`
+- `POST /v1/audio/speech`
 - `GET /v1/models`
 
-Request bodies are forwarded as JSON. Response bodies, including SSE streams, are passed through. Usage is not parsed. `anthropic-beta`, `anthropic-version`, and `openai-beta` are forwarded. `content-type` and `cache-control` are returned.
+Request bodies are forwarded as JSON. Response bodies, including SSE streams and binary audio streams, are passed through without buffering. Usage is not parsed. `audio/speech` requests send `Accept: audio/*, application/octet-stream, application/json`; other endpoints keep `Accept: application/json, text/event-stream`. `anthropic-beta`, `anthropic-version`, and `openai-beta` are forwarded. `content-type` and `cache-control` are returned.
 
 ## Connection
 

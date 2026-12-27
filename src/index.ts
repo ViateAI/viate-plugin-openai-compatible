@@ -20,6 +20,8 @@ const OUTBOUND_HEADERS: Record<string, true> = {
   "content-type": true,
   "cache-control": true,
 };
+const DEFAULT_ACCEPT = "application/json, text/event-stream";
+const SPEECH_ACCEPT = "audio/*, application/octet-stream, application/json";
 
 const PROVIDER_ID = "openai-compatible";
 const UPSTREAM_PROVIDER_SETTING_KEY = "upstreamProvider";
@@ -86,6 +88,7 @@ export const plugin: ViatePlugin = {
       listModels,
       embeddings,
       responses,
+      audioSpeech,
     };
     ctx.registerProvider(provider);
   },
@@ -191,6 +194,13 @@ export async function responses(
   return jsonRequest("POST", "responses", request, connection);
 }
 
+export async function audioSpeech(
+  request: JsonPostRequest,
+  connection: ProviderConnection,
+): Promise<HttpExchange> {
+  return jsonRequest("POST", "audio/speech", request, connection, SPEECH_ACCEPT);
+}
+
 export async function listModels(
   request: JsonGetRequest,
   connection: ProviderConnection,
@@ -289,11 +299,12 @@ async function jsonRequest(
   path: string,
   request: JsonGetRequest | JsonPostRequest,
   connection: ProviderConnection,
+  accept: string = DEFAULT_ACCEPT,
 ): Promise<HttpExchange> {
   const credentials = readCredentials(connection.credentials);
   const headers: Record<string, string> = {
     ...pickHeaders(request.headers, INBOUND_HEADERS),
-    accept: "application/json, text/event-stream",
+    accept,
   };
   if (method === "POST") {
     headers["content-type"] = "application/json";
